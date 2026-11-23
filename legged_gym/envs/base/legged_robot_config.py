@@ -1,5 +1,7 @@
 """Go2/G1 locomotion settings from Unitree RL Mjlab @ 1425b15f."""
 
+from importlib.metadata import version
+
 from .base_config import BaseConfig
 
 # Rough velocity weights adapted from mujocolab/mjlab @ 936f7a12 (Apache-2.0).
@@ -198,6 +200,24 @@ class LeggedRobotCfgPPO(BaseConfig):
             "in a separate environment.",
         },
     }
+
+    if int(version("rsl-rl-lib").split(".")[0]) >= 6:
+        agents["sac"] = {
+            "kind": "off_policy",
+            "runner_class": "rsl_rl.runners:OffPolicyRunner",
+            "algorithm_class": "rsl_rl.algorithms:SAC",
+            "actor_class": "rsl_rl.models:MLPModel",
+            "critic_class": "rsl_rl.models:QMLPModel",
+            "parameter_group": "sac",
+            "construction": "upstream",
+            "distribution": "squashed_gaussian",
+            "action_transform": "joint_limits",
+            "execution_adapter": "legged_gym.utils.off_policy_runner:SACAdapter",
+            "terminal_observation_key": "final_obs",
+            "learning_rate_fields": ["actor_learning_rate", "critic_learning_rate", "alpha_learning_rate"],
+            "refill_replay_on_resume": True,
+            "install_hint": "python -m pip install -e '.[sac]'",
+        }
 
     class evaluation:
         num_envs = 16

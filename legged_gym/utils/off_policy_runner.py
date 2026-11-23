@@ -16,11 +16,13 @@ import torch
 class ReplayAdapter:
     """Collection contract for the pinned rsl_rl_sac SAC implementation."""
 
+    storage_attr = "replay_buffer"
+
     def validate(self, algorithm):
         for method in ("act", "process_env_step", "update", "train_mode", "get_policy"):
             if not callable(getattr(algorithm, method, None)):
                 raise TypeError(f"Off-policy backend must implement {method}()")
-        if not hasattr(algorithm, "transition") or not hasattr(algorithm, "replay_buffer"):
+        if not hasattr(algorithm, "transition") or not hasattr(algorithm, self.storage_attr):
             raise TypeError("This backend requires its own execution_adapter (see FlashSACAdapter)")
 
     def act(self, algorithm, obs):
@@ -38,7 +40,50 @@ class ReplayAdapter:
         # transition inputs afterwards instead of depending on mutable act caches.
         algorithm.transition.observations = obs
         algorithm.transition.actions = actions
-        algorithm.process_env_step(next_obs, rewards, dones, extras)
+        return algorithm.process_env_step(next_obs, rewards, dones, extras)
+
+
+class SACAdapter(ReplayAdapter):
+    """Map project SAC settings and joint ranges to the rsl-rl 6 constructor."""
+
+    storage_attr = "storage"
+
+    @staticmethod
+    def configure_algorithm(env, cfg):
+        from .agent_factory import action_bounds
+
+        actor = cfg["actor"]
+        actor["distribution_cfg"] = {
+            "class_name": "rsl_rl.modules:SquashedGaussianDistribution",
+            "init_std": actor.pop("init_noise_std"),
+            **actor.get("distribution_cfg", {}),
+            "action_range": [bound.tolist() for bound in action_bounds(env)],
+        }
+        alg = cfg["algorithm"]
+        alg.pop("rnd_cfg")
+        alg["replay_buffer_capacity"] = alg.pop("replay_buffer_size")
+        alg["batch_size"] = alg.pop("mini_batch_size")
+        alg["num_updates"] = alg.pop("num_learning_epochs") * alg.pop("num_mini_batches")
+        alg["num_return_steps"] = alg.pop("n_steps")
+        alg["actor_update_interval"] = alg.pop("policy_frequency")
+        alg["target_entropy"] = -env.num_actions * alg.pop("target_entropy_scale")
+        alg["init_alpha"] = alg.pop("alpha")
+        if not alg.pop("auto_alpha"):
+            alg["alpha_learning_rate"] = 0.0
+        alg.update(
+            critic_loss_type="mse",
+            reward_normalization=False,
+            exploration_type="gaussian",
+            num_warmup_transitions=0,  # The runner counts collection iterations, including after resume.
+        )
+
+    def ready(self, algorithm):
+        return algorithm.storage.num_steps >= algorithm.num_return_steps
+
+    @staticmethod
+    def clear_storage(algorithm):
+        algorithm.storage.clear()
+        algorithm._num_steps_since_update = 0
 
 
 class FlashSACAdapter(ReplayAdapter):
@@ -185,13 +230,18 @@ class OffPolicyRunnerMixin:
         super().__init__(*args, **kwargs)
         # Capture before the optional training monitor wraps logger.log(**kwargs).
         self._logger_parameters = inspect.signature(self.logger.log).parameters
+        self._uses_step_metrics = "stats_dict" in self._logger_parameters
+        if self._uses_step_metrics:
+            self.start_training = self.cfg["start_training"]
+            self.log_interval = self.cfg["log_interval"]
 
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
-        if self.cfg.get("collector_mode", "serial") == "serial":
+        process = self.cfg.get("collector_mode", "serial") == "process"
+        if not process and not self._uses_step_metrics:
             return super().learn(num_learning_iterations, init_at_random_ep_len)
         if not isinstance(num_learning_iterations, int) or num_learning_iterations < 1:
             raise ValueError("num_learning_iterations must be positive")
-        if self.is_distributed:
+        if self.is_distributed and process:
             raise NotImplementedError("Process collection currently supports a single learner rank")
         from .agent_factory import resolve_class
         from .off_policy_profile import OffPolicyProfiler
@@ -204,7 +254,7 @@ class OffPolicyRunnerMixin:
         adapter_class = self.cfg["agent"].get("execution_adapter", "legged_gym.utils.off_policy_runner:ReplayAdapter")
         adapter = resolve_class(adapter_class)()
         adapter.validate(self.alg)
-        if not callable(getattr(self.env, "step_async", None)):
+        if process and not callable(getattr(self.env.unwrapped, "step_async", None)):
             raise ValueError("Process collection requires task_registry.make_env(..., train_cfg=train_cfg)")
         if init_at_random_ep_len:
             self.env.episode_length_buf = torch.randint_like(
@@ -212,10 +262,11 @@ class OffPolicyRunnerMixin:
             )
         obs = self.env.get_observations().to(self.device)
         self.alg.train_mode()
+        if self.is_distributed:
+            self.alg.broadcast_parameters()
         start_it = self.current_learning_iteration
         total_it = start_it + num_learning_iterations
         self._learn_start_time = time.time()  # Also supports backend wall-time checkpoint hooks.
-        log_parameters = self._logger_parameters
         window_collect = window_learn = 0.0
         window_iters = 0
         save_interval = self.cfg["save_interval"]
@@ -229,27 +280,32 @@ class OffPolicyRunnerMixin:
                 update_time = 0.0
                 updated = False
                 loss_dict = {}
+                stats_dict = {}
                 for step in range(self.cfg["num_steps_per_env"]):
                     with torch.no_grad():
                         with profiler.measure("inference"):
                             actions = adapter.act(self.alg, obs)
                         with profiler.measure("action_transfer"):
                             env_actions = actions.to(self.env.device)
-                        with profiler.measure("dispatch"):
-                            self.env.step_async(env_actions)
+                        if process:
+                            with profiler.measure("dispatch"):
+                                self.env.step_async(env_actions)
                     if (
-                        step == self.cfg["num_steps_per_env"] - 1
+                        process
+                        and step == self.cfg["num_steps_per_env"] - 1
                         and it > self.start_training
                         and adapter.ready(self.alg)
                     ):
                         before = time.perf_counter()
                         with profiler.measure("update"):
-                            loss_dict = self.alg.update()
+                            loss_dict, stats_dict = self._update()
                         update_time += time.perf_counter() - before
                         updated = True
                     with torch.no_grad():
                         with profiler.measure("receive"):
-                            next_obs, rewards, dones, extras = self.env.step_wait()
+                            next_obs, rewards, dones, extras = (
+                                self.env.step_wait() if process else self.env.step(env_actions)
+                            )
                         if profiler.enabled:
                             for key, value in self.env.last_step_metrics.items():
                                 profiler.totals[key] += value
@@ -266,15 +322,18 @@ class OffPolicyRunnerMixin:
                                 dones.to(self.device),
                             )
                         with profiler.measure("replay_insert"):
-                            adapter.observe(self.alg, obs, actions, next_obs, rewards, dones, extras)
-                        self.logger.process_env_step(
-                            rewards, dones, extras, getattr(self.alg, "intrinsic_rewards", None)
-                        )
+                            step_metrics = adapter.observe(self.alg, obs, actions, next_obs, rewards, dones, extras)
+                        if self._uses_step_metrics:
+                            self.logger.process_env_step(dones, extras, step_metrics)
+                        else:
+                            self.logger.process_env_step(
+                                rewards, dones, extras, getattr(self.alg, "intrinsic_rewards", None)
+                            )
                         obs = next_obs
                 if it >= self.start_training and not updated:
                     before = time.perf_counter()
                     with profiler.measure("update"):
-                        loss_dict = self.alg.update()
+                        loss_dict, stats_dict = self._update()
                     update_time += time.perf_counter() - before
                 elapsed = time.perf_counter() - start
                 if profiler.enabled:
@@ -293,8 +352,8 @@ class OffPolicyRunnerMixin:
                         window_learn,
                         window_iters,
                         loss_dict,
-                        log_parameters,
-                        adapter.learning_rate(self.alg),
+                        stats_dict,
+                        adapter,
                     )
                     profiler.record(it, window_iters, self.logger)
                     window_collect = window_learn = 0.0
@@ -313,8 +372,11 @@ class OffPolicyRunnerMixin:
         finally:
             resources.close()
 
-    def _log_overlap_window(self, it, start_it, total_it, collect, learn, count, losses, parameters, learning_rate):
-        rnd = getattr(self.alg, "rnd", None)
+    def _update(self):
+        result = self.alg.update()
+        return result if self._uses_step_metrics else (result, {})
+
+    def _log_overlap_window(self, it, start_it, total_it, collect, learn, count, losses, stats, adapter):
         kwargs = dict(
             it=it,
             start_it=start_it,
@@ -322,14 +384,20 @@ class OffPolicyRunnerMixin:
             collect_time=collect,
             learn_time=learn,
             loss_dict=losses,
-            learning_rate=learning_rate,
-            action_std=self.alg.get_policy().output_std,
-            rnd_weight=rnd.weight if rnd is not None else None,
         )
-        if "alpha" in parameters:
+        if self._uses_step_metrics:
+            kwargs["stats_dict"] = stats
+        else:
+            rnd = getattr(self.alg, "rnd", None)
+            kwargs.update(
+                learning_rate=adapter.learning_rate(self.alg),
+                action_std=self.alg.get_policy().output_std,
+                rnd_weight=rnd.weight if rnd is not None else None,
+            )
+        if "alpha" in self._logger_parameters:
             kwargs["alpha"] = getattr(self.alg, "alpha", None)
         size = self.cfg["num_steps_per_env"] * self.env.num_envs * self.gpu_world_size
-        if "collection_size_override" in parameters:
+        if "collection_size_override" in self._logger_parameters:
             kwargs["collection_size_override"] = size * count
         else:
             kwargs["collect_time"], kwargs["learn_time"] = collect / count, learn / count

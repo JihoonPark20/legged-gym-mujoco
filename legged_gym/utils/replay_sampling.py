@@ -155,7 +155,9 @@ def sampling_session(algorithm, mode, profiler):
     if mode == "native" and not profiler.enabled:
         yield
         return
-    storage = algorithm.replay_buffer
+    storage = getattr(algorithm, "replay_buffer", None)
+    if storage is None:
+        storage = algorithm.storage
     method = "sample" if callable(getattr(storage, "sample", None)) else "mini_batch_generator"
     if not callable(getattr(storage, method, None)):
         yield

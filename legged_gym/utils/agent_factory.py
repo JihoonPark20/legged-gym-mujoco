@@ -132,11 +132,15 @@ def check_backend(cfg):
         classes = {key: resolve_class(spec[key]) for key in fields}
     except (ImportError, AttributeError) as error:
         hint = spec.get("install_hint", "Install the package providing the configured classes.")
+        if spec["actor_class"] == "rsl_rl.models:SACActorModel":
+            hint = "For a SAC fork checkpoint, install .[sac-legacy] in a separate environment."
         raise RuntimeError(f"Backend for {cfg.runner.algorithm!r} is unavailable. {hint}") from error
     return classes
 
 
-def model_api():
+def model_api(spec=None):
+    if spec and spec["algorithm_class"] == "rsl_rl.algorithms:SAC" and spec["construction"] == "upstream":
+        return "sac-v6"
     # Retain the checkpoint compatibility marker used by existing project runs.
     model = resolve_class("rsl_rl.models:MLPModel")
     return "v5" if "distribution_cfg" in inspect.signature(model.__init__).parameters else "v4"
@@ -253,7 +257,7 @@ def validate_config(env, cfg):
     adapter = resolve_class(spec["execution_adapter"]) if "execution_adapter" in spec else None
     if adapter is not None and hasattr(adapter, "validate_config"):
         adapter.validate_config(env, cfg)
-    if spec["construction"] != "actor_critic_replay":
+    if spec["construction"] != "actor_critic_replay" and spec["algorithm_class"] != "rsl_rl.algorithms:SAC":
         return
     alg = cfg["algorithm"]
     for key in ("replay_buffer_size", "mini_batch_size", "num_learning_epochs", "num_mini_batches", "n_steps"):
@@ -352,6 +356,7 @@ class AgentEnvironment:
 
     def _transfer(self, result):
         obs, rewards, dones, extras = result
+        # Upstream SAC transfers final_obs itself. The legacy fork needs it on the learner.
         if "time_outs_obs" in extras:
             extras = {**extras, "time_outs_obs": extras["time_outs_obs"].to(self.learner_device)}
         return obs, rewards, dones, extras
@@ -359,19 +364,25 @@ class AgentEnvironment:
 
 def override_learning_rate(algorithm, value):
     """Update all exposed optimizers and their matching scheduler attributes."""
+    sac_rates = getattr(algorithm, "_base_learning_rates", None)
     for name, optimizer in vars(algorithm).items():
         if isinstance(optimizer, torch.optim.Optimizer) and name.endswith("optimizer"):
+            fixed_alpha = name == "alpha_optimizer" and sac_rates is not None and sac_rates[2] == 0
+            rate = 0.0 if fixed_alpha else value
             rate_name = name.removesuffix("optimizer") + "learning_rate"
             descriptor = getattr(type(algorithm), rate_name, None)
             if hasattr(algorithm, rate_name) and not (isinstance(descriptor, property) and descriptor.fset is None):
-                setattr(algorithm, rate_name, value)
+                setattr(algorithm, rate_name, rate)
             for group in optimizer.param_groups:
-                group["lr"] = value
+                group["lr"] = rate
                 if "initial_lr" in group:
-                    group["initial_lr"] = value
+                    group["initial_lr"] = rate
             scheduler = getattr(algorithm, name.removesuffix("optimizer") + "scheduler", None)
             if scheduler is not None and hasattr(scheduler, "base_lrs"):
-                scheduler.base_lrs = [value] * len(optimizer.param_groups)
+                scheduler.base_lrs = [rate] * len(optimizer.param_groups)
+    if sac_rates is not None:
+        algorithm._base_learning_rates = (value, value, value if sac_rates[2] else 0.0)
+        algorithm.learning_rate = value
 
 
 class AgentCheckpointMixin:
@@ -381,7 +392,7 @@ class AgentCheckpointMixin:
         metadata = dict(infos or {})
         state = {
             "algorithm": self.algorithm_name,
-            "model_api": model_api(),
+            "model_api": model_api(self.agent_spec),
             "agent_spec": self.agent_spec,
             "contract": policy_contract(self.env),
             "training_state": self.env.training_state_dict(),
@@ -404,8 +415,9 @@ class AgentCheckpointMixin:
             raise ValueError("Checkpoint policy contract is missing")
         if state.get("algorithm", "ppo") != self.algorithm_name:
             raise ValueError("Checkpoint algorithm does not match the selected algorithm")
-        if state.get("model_api", "v5") != model_api():
-            raise ValueError("Checkpoint rsl-rl model API differs; use the backend that saved it")
+        if state.get("model_api", "v5") != model_api(self.agent_spec):
+            hint = " Use .[sac-legacy] for SAC fork checkpoints." if self.algorithm_name == "sac" else ""
+            raise ValueError(f"Checkpoint rsl-rl model API differs; use the backend that saved it.{hint}")
         if "agent_spec" in state and state["agent_spec"] != self.agent_spec:
             raise ValueError("Checkpoint agent definition does not match the configured agent")
         expected_contract = policy_contract(self.env)
@@ -437,7 +449,10 @@ class AgentCheckpointMixin:
             for key in self.agent_spec.get("checkpoint_counters", []):
                 setattr(self.alg, key, state.get(key, 0))
             if self.agent_spec.get("refill_replay_on_resume", False):
-                self.alg.clear_storage()
+                if hasattr(adapter, "clear_storage"):
+                    adapter.clear_storage(self.alg)
+                else:
+                    self.alg.clear_storage()
                 self.start_training = self.current_learning_iteration + self.cfg["start_training"]
         return infos
 
@@ -454,7 +469,11 @@ def create_agent(env, cfg, log_dir=None, device="cpu"):
     config = runner_config(cfg)
     validate_config(env, config)
     spec = config["agent"]
+    adapter = classes.get("execution_adapter")
+    if adapter is not None and hasattr(adapter, "configure_algorithm"):
+        adapter.configure_algorithm(env, config)
     env.capture_terminal_observations = spec["kind"] == "off_policy"
+    env.terminal_observation_key = spec.get("terminal_observation_key", "time_outs_obs")
     bases = (AgentCheckpointMixin, classes["runner_class"])
     if spec["kind"] == "off_policy":
         from .off_policy_runner import OffPolicyRunnerMixin

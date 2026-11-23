@@ -162,6 +162,7 @@ class _Connection:
 class EnvironmentFactory:
     task_class: type
     cfg: object
+    terminal_observation_key: str = "time_outs_obs"
 
     def __call__(self):
         return self.task_class(cfg=self.cfg, physics_engine="mujoco", sim_device="cpu", headless=True)
@@ -180,6 +181,7 @@ def _worker(endpoint, factory, profiling):
     try:
         env = factory()
         env.capture_terminal_observations = True
+        env.terminal_observation_key = factory.terminal_observation_key
         if profiling:
             from .off_policy_profile import collector_timers
 

@@ -91,9 +91,10 @@ class TaskRegistry:
             resolve_rl_device(getattr(args, "rl_device", "auto")),
             playback=getattr(args, "play", False),
         )
+        spec = agent_spec(train_cfg)
         if (
             not getattr(args, "play", False)
-            and agent_spec(train_cfg)["kind"] == "off_policy"
+            and spec["kind"] == "off_policy"
             and train_cfg.off_policy.collector_mode == "process"
         ):
             from .collector import EnvironmentFactory, ProcessEnvironment
@@ -104,7 +105,9 @@ class TaskRegistry:
             if not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf"):
                 raise ValueError("collector_timeout must be finite and positive")
             env = ProcessEnvironment(
-                EnvironmentFactory(self.get_task_class(name), env_cfg),
+                EnvironmentFactory(
+                    self.get_task_class(name), env_cfg, spec.get("terminal_observation_key", "time_outs_obs")
+                ),
                 timeout=timeout,
                 transport=train_cfg.off_policy.collector_transport,
                 profiling=train_cfg.off_policy.profile != "off",

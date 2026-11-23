@@ -25,6 +25,8 @@ class LeggedRobot(VecEnv):
         if cfg.env.num_envs < 1 or cfg.sim.dt <= 0 or cfg.control.decimation < 1 or cfg.env.episode_length_s <= 0:
             raise ValueError("Environment count, timestep, decimation and episode length must be positive")
         self.cfg, self.headless = cfg, headless
+        self.capture_terminal_observations = False
+        self.terminal_observation_key = "time_outs_obs"
         self.device = torch.device("cpu")
         self.num_envs, self.num_actions = cfg.env.num_envs, cfg.env.num_actions
         self.dt = cfg.sim.dt * cfg.control.decimation
@@ -280,11 +282,17 @@ class LeggedRobot(VecEnv):
         # True termination takes precedence when a failure coincides with the time limit.
         time_outs = self.time_out_buf & ~self.terminated_buf
         extras = {"time_outs": torch.from_numpy(time_outs)}
-        if getattr(self, "capture_terminal_observations", False) and time_outs.any():
-            # Replay must bootstrap from the final state, never the auto-reset state.
-            self.compute_observations()
-            extras["time_outs_obs"] = self.obs_buf.clone()
         ids = np.flatnonzero(self.reset_buf)
+        key = self.terminal_observation_key
+        if self.capture_terminal_observations and ids.size and (key == "final_obs" or time_outs.any()):
+            if key == "final_obs":
+                # mj_step leaves derived sensor values one physics substep behind qpos/qvel.
+                self.sim.forward(ids)
+                self._refresh_state()
+                self._foot_sensor_cache = self.sim.foot_contacts
+            self.compute_observations()
+            # compute_observations exports independent tensors on every call.
+            extras[key] = self.obs_buf
         if ids.size:
             extras["log"] = self._episode_metrics(ids)
             self.reset_idx(ids)

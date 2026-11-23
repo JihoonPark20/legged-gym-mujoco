@@ -160,8 +160,15 @@ class TrainingMonitor:
     def _log(self, **kwargs):
         result = self._original_log(**kwargs)
         logger = self.runner.logger
-        reward = float(np.mean(logger.rewbuffer)) if logger.rewbuffer else None
-        length = float(np.mean(logger.lenbuffer)) * self.env.dt if logger.lenbuffer else None
+        if "stats_dict" in kwargs:
+            rewards = logger.step_buffers.get("Training/mean_reward", ())
+            lengths = logger.length_buffer
+            learning_rate = self.runner.alg.learning_rate
+        else:
+            rewards, lengths = logger.rewbuffer, logger.lenbuffer
+            learning_rate = kwargs["learning_rate"]
+        reward = float(np.mean(rewards)) if rewards else None
+        length = float(np.mean(lengths)) * self.env.dt if lengths else None
         elapsed = kwargs["collect_time"] + kwargs["learn_time"]
         with self._lock:
             self._stats = {
@@ -169,7 +176,7 @@ class TrainingMonitor:
                 "total": kwargs["total_it"],
                 "reward": reward,
                 "length": length,
-                "lr": kwargs["learning_rate"],
+                "lr": learning_rate,
                 "fps": kwargs.get("collection_size_override", self.env.num_envs * self.runner.cfg["num_steps_per_env"])
                 / max(elapsed, 1e-9),
                 "collect": kwargs["collect_time"],
