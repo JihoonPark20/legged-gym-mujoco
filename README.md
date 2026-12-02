@@ -4,7 +4,7 @@
 
 ![MuJoCo rough terrain overview](resources/images/terrain_teaser.png)
 
-Train **Unitree Go2** and **G1 (29 DoF)** to walk on flat or rough terrain. **MuJoCo 4.0.1** runs physics on the CPU. Training selects the first available device in the order **CUDA → MPS → CPU**.
+Train **Unitree Go2** and **G1 (29 DoF)** to walk on flat or rough terrain. **MuJoCo 4.1.0** runs physics on the CPU. Training selects the first available device in the order **CUDA → MPS → CPU**.
 
 Tasks are based on [Unitree RL Mjlab](https://github.com/unitreerobotics/unitree_rl_mjlab), following the [legged_gym](https://github.com/leggedrobotics/legged_gym) project structure.
 

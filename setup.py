@@ -25,7 +25,7 @@ setup(
         ]
     },
     install_requires=[
-        "mujoco==4.0.1",
+        "mujoco==4.1.0",
         "rsl-rl-lib>=4.0.1,<=6.0.0",
         "torch>=2.6.0",
         "numpy>=1.26",
